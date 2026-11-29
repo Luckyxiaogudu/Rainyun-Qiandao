@@ -1,8 +1,8 @@
-# Rainyun-Qiandao-v3.2 (Selenium)
+# Rainyun-Qiandao-v3.3 (Selenium)
 
 **🐳 容器化部署，内置定时任务**
 
-**v3.2 版本更新！适配雨云积分任务改版（签到按钮变为“去签到”+ 弹窗二次确认）**
+**v3.3 版本更新！修复 Cap 验证码导致的签到失败（`CLEAN_BROWSER` 干净模式）**
 
 **雨云签到工具 容器化部署后可实现每日自动签到~**
 
@@ -92,9 +92,13 @@ cp .env.example .env
 | `SCHEDULE_TIME`       | 定时执行时间（仅 schedule 模式） | `08:00` |
 | `DEBUG`               | 开启调试日志                     | `false` |
 | `MAX_DELAY`           | 多账号错峰启动最大随机延时（秒） | `15`    |
-| `MAX_WORKERS`         | 最大并发线程数                   | `3`     |
+| `MAX_WORKERS`         | 最大并发线程数（内存小的 VPS 建议 `1`；Docker compose 默认 `1`） | `3`     |
 | `TIMEOUT`             | 请求超时时间（毫秒）             | `30000` |
 | `CHECKIN_MAX_RETRIES` | 签到失败最大重试次数             | `2`     |
+| `DAILY_REWARD`        | 每日奖励自动选择：`points`=500 积分（默认）/ `lottery`=抽奖券 × 1 | `points` |
+| `CLEAN_BROWSER`       | 干净浏览器（默认开启）：跳过 stealth/指纹脚本，用页面自己的 Cap widget 验证；仅调试旧模式时设 `false`。无桌面 Linux 仍需 `xvfb-run` | `true` |
+
+> **内存建议**：单账号 1 GB 起步（`MAX_WORKERS=1` + swap），Docker/青龙建议 2 GB；多账号并发建议 2 GB 以上。Xvfb 本身只占几十 MB，主要占用是 Chrome。
 
 #### 🌐 代理 IP（可选）
 
@@ -270,12 +274,28 @@ http://192.168.1.1:8080
 
 ## 更新日志
 
+### 2026-11-27 (v3.3)
+
+- 2026-11-27 起，雨云签到验证码切换为 Cap。Cap 的 instrumentation 会检测 Selenium 的 `cdc_` 标记、`navigator.webdriver` 与 stealth/指纹篡改，新增 `CLEAN_BROWSER`：关闭 automation 开关、跳过 stealth/指纹脚本、使用 Chrome 原生 UA、Xvfb 有头运行、清理 `cdc_` 标记
+- GitHub Actions 与 Docker 默认启用 `CLEAN_BROWSER`：Actions 通过 `xvfb-run` 提供有头环境，Docker 使用基础镜像自带的 Xvfb（`DISPLAY=:99`）
+- `CLEAN_BROWSER` 现已默认开启，无需设置；旧模式（headless + stealth + 指纹）无法通过 Cap，该变量降级为调试逃生口，仅对比测试时设 `false`
+- 感谢 @3259006402 在 [PR #4](https://github.com/LeapYa/Rainyun-Qiandao/pull/4) 贡献每日签到奖励选择功能
+- 新增 `DAILY_REWARD` 环境变量：每日签到奖励可选 `points`（500 积分，默认）或 `lottery`（抽奖券 × 1），不配置时行为与之前完全一致
+- 签到弹窗奖励按钮改为按文案匹配选择，命中不到配置的文案时回退到第一个按钮并告警，避免前端再改文案就整段漏签
+- 支持别名（integral / 积分 / 500积分 / ticket / 抽奖券 / 抽奖），大小写、空格、下划线不影响解析
+- 采纳 Copilot 审查建议：匹配前先等待奖励按钮可见，选中后确认按钮可点击再返回，避免弹窗未就绪时误判文案不匹配或点击失败
+- 修复签到结果误报：60 秒轮询结束时若验证码未触发且未见“已领取/已完成”，改判失败走重试，不再误报成功
+- 修复发布版本时重复触发签到：`daily-checkin.yml` 的 push 触发限定 `main` 分支（推 tag 不再触发），并加 `concurrency` 互斥，避免两个运行同时对同一账号签到、验证码挑战互相顶掉（11-28 00:08 误报成功的根因）
+
 ### 2026-11-26 (v3.2)
 
 - 感谢 @zizaiweiwo 在 [issue #3](https://github.com/LeapYa/Rainyun-Qiandao/issues/3) 反馈页面改动并指出新按钮结构，本次修复据此定位
 - 修复雨云积分任务改版导致的签到失败：每日签到由 `<a>领取奖励</a>` 改为 `button.daily-check-in-task`（文字“去签到 / 已完成”），点击后需在弹窗内再点“500 积分”才触发验证码。新版按“点任务按钮 → 点弹窗奖励 → 识别验证码 → 等待已领取”执行，旧结构继续兼容，页面灰度期间不漏签
 - 修复改版后积分节点读取失败被误判为签到失败：积分读不到时记 0 并继续，签到结果以按钮/弹窗状态为准
 - 验证码轮询不再只依赖旧版 `div#t_verify` 加载框，改为检测实际可见的验证码 iframe，兼容慢网络下弹窗迟到
+
+<details>
+<summary>📜 历史更新日志（v3.1 及更早，点击展开）</summary>
 
 ### 2026-09-24 (v3.1)
 
@@ -315,9 +335,6 @@ http://192.168.1.1:8080
 - 修复签到失败时 Actions 仍显示绿色成功的问题（补 `sys.exit(1)`）
 - 精确化领取奖励按钮 xpath，避免误匹配"关注雨云"旁的同名按钮
 - 推送通知响应超时从 10 秒延长到 30 秒
-
-<details>
-<summary>📜 历史更新日志（点击展开）</summary>
 
 ### 2026-03-30
 
@@ -401,11 +418,17 @@ GitHub 对 Fork 仓库的定时任务有限制，需要手动激活：
 
 v3.1 起不需要。仓库内置「同步上游仓库」workflow，每天北京时间 6:30 自动检查上游并合并更新到你的 Fork（你本地的修改在冲突时优先保留）。唯一的例外：v3.1 之前 Fork 的老仓库还没有这个 workflow，需手动 Sync fork 一次把 v3.1 拉下来，之后即全自动。
 
+### Q: 点了「500 积分」后一直停在弹窗 / 日志显示“等待签到完成中...”？
+
+雨云签到已改用 Cap 验证码，Cap 会检测 Selenium 的 `cdc_`、`navigator.webdriver` 以及 stealth/指纹篡改。`CLEAN_BROWSER` 默认开启（Docker 与 Actions 内置 Xvfb 有头环境），无需设置；VPS/青龙等无桌面 Linux 只需用 `xvfb-run` 运行。旧模式（headless + stealth + 指纹）已无法通过 Cap，该变量仅在调试对比时设为 `false`。
+
 ## 致谢
 
 本项目基于 [Rainyun-Qiandao](https://github.com/SerendipityR-2022/Rainyun-Qiandao) 开发，感谢原作者的开源贡献。
 
 验证码识别模块（ICR）移植自上游仓库，其思路源自 [RainyunCheckIn@FalseHappiness](https://github.com/FalseHappiness/RainyunCheckIn)，在此一并感谢。
+
+每日签到奖励选择功能（`DAILY_REWARD`）由 [@3259006402](https://github.com/3259006402) 在 [PR #4](https://github.com/LeapYa/Rainyun-Qiandao/pull/4) 贡献，感谢其提交。
 
 > [!NOTE]
 > **免责声明与致谢**

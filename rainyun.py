@@ -59,6 +59,37 @@ def apply_browser_timezone(driver):
     except Exception as exc:
         logger.warning(f"设置浏览器时区失败: {exc}")
 
+# ==========================================
+# 每日签到奖励选择（DAILY_REWARD）
+# ==========================================
+# 新版签到弹窗里有多个奖励按钮（500 积分 / 抽奖券 × 1），点其中一个才会拉起腾讯验证码。
+# 由环境变量决定点哪个；不配置时默认 points，行为与改动前完全一致。
+DAILY_REWARD_CHOICES = {
+    "points": ("500积分",),
+    "lottery": ("抽奖券", "抽奖"),
+}
+DAILY_REWARD_ALIASES = {
+    "points": "points", "point": "points", "integral": "points", "integrals": "points",
+    "积分": "points", "500": "points", "500积分": "points", "500分": "points",
+    "lottery": "lottery", "ticket": "lottery", "tickets": "lottery",
+    "draw": "lottery", "raffle": "lottery",
+    "抽奖": "lottery", "抽奖券": "lottery", "券": "lottery",
+}
+
+
+def get_daily_reward_choice():
+    """读取每日签到奖励选择：points = 500 积分（默认），lottery = 抽奖券 × 1。"""
+    import re
+
+    raw = (os.getenv("DAILY_REWARD", "points") or "points").strip()
+    key = re.sub(r"[\s_\-]+", "", raw).lower()
+    choice = DAILY_REWARD_ALIASES.get(key)
+    if choice is None:
+        logger.warning(f"DAILY_REWARD=\"{raw}\" 无法识别（可选 points / lottery），按默认 points 处理")
+        return "points"
+    return choice
+
+
 # 全局变量，用于存储Selenium模块
 selenium_modules = None
 
@@ -2034,6 +2065,13 @@ def init_selenium(account_id: str, proxy: str = None):
     Service = modules['Service']
     
     ops = Options()
+    clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+    if clean_browser:
+        # 保留真实浏览器特征：关闭 AutomationControlled，移除 enable-automation 开关。
+        # Cap 的 instrumentation 会检测 Selenium/CDP/stealth 篡改，干净模式尽量不做这些。
+        ops.add_argument("--disable-blink-features=AutomationControlled")
+        ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+        ops.add_experimental_option("useAutomationExtension", False)
     ops.add_argument("--no-sandbox")
     ops.add_argument("--disable-dev-shm-usage")  # Docker 环境优化
     ops.add_argument("--disable-extensions")
@@ -2049,21 +2087,27 @@ def init_selenium(account_id: str, proxy: str = None):
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
     
-    # 添加账号专属 User-Agent（相同账号每次相同）
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")  # 只显示前50个字符
+    # 添加账号专属 User-Agent（相同账号每次相同）；干净模式使用 Chrome 原生 UA
+    if clean_browser:
+        logger.info("使用 Chrome 原生 User-Agent（CLEAN_BROWSER=true）")
+    else:
+        user_agent = get_random_user_agent(account_id)
+        ops.add_argument(f"--user-agent={user_agent}")
+        logger.info(f"使用 User-Agent: {user_agent[:50]}...")  # 只显示前50个字符
     
     
     if debug:
         ops.add_experimental_option("detach", True)
     
-    # 设置窗口大小（避免因窗口太小导致元素重叠或误点击）
-    ops.add_argument("--window-size=1920,1080")
+    # 设置窗口大小（干净模式下控制在常见 Xvfb 屏幕内，避免触发 window_exceeds_screen）
+    ops.add_argument("--window-size=1280,900" if clean_browser else "--window-size=1920,1080")
     
     if linux:
-        ops.add_argument("--headless")
-        ops.add_argument("--disable-gpu")
+        if not clean_browser:
+            ops.add_argument("--headless")
+            ops.add_argument("--disable-gpu")
+        elif not os.environ.get("DISPLAY"):
+            logger.warning("CLEAN_BROWSER 在 Linux 下需要 DISPLAY/Xvfb，Chrome 可能无法启动")
 
         # 检测 ChromeDriver 路径
         # 仅 Docker 使用固定路径 /usr/bin/chromedriver；Actions runner 预装的同名文件
@@ -2417,6 +2461,45 @@ def wait_captcha_or_modal(driver, timeout):
     return "none"
 
 
+def pick_reward_button(driver, choice, timeout, logger_adapter):
+    """在签到弹窗里按 DAILY_REWARD 选择奖励按钮，返回 (按钮, 是否命中配置文案)。
+
+    找不到配置的文案时回退到第一个按钮，避免前端再改文案就整段漏签。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    EC = modules['EC']
+    WebDriverWait = modules['WebDriverWait']
+    import re
+
+    wait = WebDriverWait(driver, timeout)
+    # 等按钮可见再读文案：弹窗已插入 DOM 但尚未显示时文案为空，会被误判为不匹配
+    buttons = wait.until(
+        EC.visibility_of_all_elements_located((By.CSS_SELECTOR, "button.daily-check-in__reward"))
+    )
+    if not buttons:
+        return None, False
+
+    keywords = DAILY_REWARD_CHOICES.get(choice) or DAILY_REWARD_CHOICES["points"]
+    for btn in buttons:
+        try:
+            text = re.sub(r"\s+", "", btn.text or "")
+        except Exception:
+            continue
+        if any(k in text for k in keywords):
+            return wait.until(EC.element_to_be_clickable(btn)), True
+
+    first_text = ""
+    try:
+        first_text = buttons[0].text.strip()
+    except Exception:
+        pass
+    logger_adapter.warning(
+        f"签到弹窗里没有匹配「{'/'.join(keywords)}」的奖励，回退到第一个按钮（{first_text}）"
+    )
+    return wait.until(EC.element_to_be_clickable(buttons[0])), False
+
+
 def save_cookies(driver, account_id):
     """保存当前账号的 Cookie 到本地文件"""
     import json
@@ -2656,19 +2739,51 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
         driver = init_selenium(current_user, proxy=proxy)
         apply_browser_timezone(driver)
         
-        # 过 Selenium 检测
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
-        
-        # 注入浏览器指纹随机化脚本（基于账号生成确定性指纹）
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": fingerprint_js
-        })
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+        if clean_browser:
+            # Cap 会把 stealth/指纹篡改当成自动化：干净模式不注入这些脚本，
+            # 只清理 ChromeDriver 注入的 cdc_ / $cdc_ 标记（Cap 会扫描这些全局变量）
+            cleanup_js = """
+            (function () {
+              function clean() {
+                try {
+                  Object.keys(window).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete window[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+                try {
+                  Object.keys(document).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete document[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+              }
+              clean();
+              setTimeout(clean, 0);
+              setTimeout(clean, 100);
+              setInterval(clean, 500);
+              document.addEventListener('DOMContentLoaded', clean);
+            })();
+            """
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": cleanup_js})
+            logger_adapter.info("干净浏览器模式：跳过 stealth/指纹脚本，清理 cdc_ 标记")
+        else:
+            # 过 Selenium 检测
+            with open("stealth.min.js", mode="r") as f:
+                js = f.read()
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": js
+            })
+            
+            # 注入浏览器指纹随机化脚本（基于账号生成确定性指纹）
+            fingerprint_js = generate_fingerprint_script(current_user)
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": fingerprint_js
+            })
+            logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
         
         wait = WebDriverWait(driver, timeout)
         
@@ -2907,10 +3022,21 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
             if is_new_ui:
                 logger_adapter.info("点击每日签到，打开签到弹窗")
                 earn.click()
-                # 弹窗内点“500 积分”才会拉起腾讯验证码；抽奖券是另一个选项
-                reward = WebDriverWait(driver, 15).until(
-                    EC.element_to_be_clickable((By.CSS_SELECTOR, "button.daily-check-in__reward")))
-                logger_adapter.info(f"点击签到奖励: [{reward.text.strip()}]")
+                # 弹窗内有“500 积分 / 抽奖券”多个奖励，点其中一个才会拉起腾讯验证码；
+                # 选哪个由 DAILY_REWARD 决定，默认 points（500 积分）与旧行为一致
+                reward_choice = get_daily_reward_choice()
+                reward, reward_matched = pick_reward_button(driver, reward_choice, 15, logger_adapter)
+                if reward is None:
+                    raise TimeoutException("签到弹窗里没有可用的奖励按钮")
+                reward_text = ""
+                try:
+                    reward_text = reward.text.strip()
+                except Exception:
+                    pass
+                logger_adapter.info(
+                    f"点击签到奖励: [{reward_text}]（DAILY_REWARD={reward_choice}"
+                    f"{'' if reward_matched else '，未匹配已回退'}）"
+                )
                 reward.click()
                 if wait_captcha_or_modal(driver, timeout) == "captcha":
                     logger_adapter.info("处理验证码")
@@ -2975,7 +3101,10 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                             continue
                 logger_adapter.warning("等待签到完成中...")
             else:
-                logger_adapter.warning("轮询等待签到完成超时（60秒），继续后续流程")
+                if not captcha_done:
+                    # 既没处理验证码也没确认“已领取/已完成”，奖励必然未领取，抛错走重试
+                    raise TimeoutException("轮询 60 秒未确认签到完成（验证码未触发且未见已领取）")
+                logger_adapter.warning("轮询等待签到完成超时（60秒），验证码已通过，继续后续流程")
         else:
             logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
 
@@ -3145,7 +3274,7 @@ if __name__ == "__main__":
 
     # 初始化日志（使用新的日志轮转功能）
     logger = setup_logging()
-    ver = "3.2"
+    ver = "3.3"
     logger.info("===================================================================")
     logger.info(f"🌧️ Rainyun-Qiandao v{ver} (Selenium)")
     logger.info("👨‍💻 Based on original project by: SerendipityR-2022")

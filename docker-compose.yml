@@ -48,9 +48,14 @@ services:
       - SMTP_TO=${SMTP_TO}
       # 运行模式配置
       - RUN_MODE=once
+      # 干净浏览器：跳过 stealth/指纹脚本，使用页面自己的 Cap widget 验证
+      - CLEAN_BROWSER=${CLEAN_BROWSER:-true}
+      # 每日奖励选择：points=500 积分（默认），lottery=抽奖券 × 1
+      - DAILY_REWARD=${DAILY_REWARD:-points}
       # 可选配置
       - DEBUG=${DEBUG:-false}
       - MAX_DELAY=${MAX_DELAY:-5}
+      - MAX_WORKERS=${MAX_WORKERS:-1}
       - TIMEOUT=${TIMEOUT:-15000}
       # Python环境配置
       - PYTHONUNBUFFERED=1
@@ -61,8 +66,8 @@ services:
       # 挂载临时目录（用于验证码图片）
       - ./temp:/app/temp
       - ./logs:/app/logs
-    # 内存限制
-    mem_limit: 512m
+    # 内存限制（干净模式 Chrome + Xvfb 至少 1g）
+    mem_limit: 1g
     # CPU限制
     cpus: '0.3'
     # 安全配置
@@ -103,9 +108,14 @@ services:
       # 运行模式配置
       - RUN_MODE=schedule
       - SCHEDULE_TIME=${SCHEDULE_TIME:-08:00}
+      # 干净浏览器：跳过 stealth/指纹脚本，使用页面自己的 Cap widget 验证
+      - CLEAN_BROWSER=${CLEAN_BROWSER:-true}
+      # 每日奖励选择：points=500 积分（默认），lottery=抽奖券 × 1
+      - DAILY_REWARD=${DAILY_REWARD:-points}
       # 可选配置
       - DEBUG=${DEBUG:-false}
       - MAX_DELAY=${MAX_DELAY:-5}
+      - MAX_WORKERS=${MAX_WORKERS:-1}
       - TIMEOUT=${TIMEOUT:-15000}
       # Python环境配置
       - PYTHONUNBUFFERED=1
